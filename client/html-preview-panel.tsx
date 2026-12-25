@@ -119,12 +119,14 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
   const [stats, setStats] = useState({ requested: 0, loaded: 0, failed: 0 });
   const [failedDetails, setFailedDetails] = useState<FailedAssetDetail[]>([]);
   const [showErrors, setShowErrors] = useState(false);
+  const [frameStoppedMsg, setFrameStoppedMsg] = useState<string | null>(null);
   const [openingBrowser, setOpeningBrowser] = useState(false);
 
   const frameRef = useRef<HtmlFrameHandle>(null);
   const mountedRef = useRef(true);
   const frameLoadedRef = useRef(false);
   const autoRetryCountRef = useRef(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statsRef = useRef({ requested: 0, loaded: 0, failed: 0 });
   const statsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const assetCacheRef = useRef<Map<string, Promise<AssetResult>>>(new Map());
@@ -137,6 +139,10 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
       if (statsTimerRef.current !== null) {
         clearTimeout(statsTimerRef.current);
         statsTimerRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
       }
     };
   }, []);
@@ -171,6 +177,7 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
     setStats({ requested: 0, loaded: 0, failed: 0 });
     setFailedDetails([]);
     setShowErrors(false);
+    setFrameStoppedMsg(null);
   }, [file.path, rawHtml, reloadTick]);
 
   useEffect(() => {
@@ -319,17 +326,27 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
 
   const handleFrameLoad = useCallback(() => {
     frameLoadedRef.current = true;
+    setFrameStoppedMsg(null);
   }, []);
 
   const handleFrameError = useCallback(
     (event: HtmlFrameErrorEvent) => {
-      if (event.type === "navigation" && !frameLoadedRef.current && autoRetryCountRef.current < 1) {
-        // Recover once automatically if HtmlFrame's 50ms initial ready-handshake timer tripped under heavy load.
+      if (event.type === "navigation" && !frameLoadedRef.current && autoRetryCountRef.current < 2) {
+        // Recover automatically when Paseo HtmlFrame's 50ms initial ready-handshake timer trips under load.
         autoRetryCountRef.current += 1;
-        setReloadTick((v) => v + 1);
+        if (retryTimerRef.current !== null) clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null;
+          if (mountedRef.current) setReloadTick((v) => v + 1);
+        }, 120);
         return;
       }
-      if (event.type === "navigation" || event.type === "load") {
+      if (event.type === "navigation") {
+        setFrameStoppedMsg(event.message);
+        toast.show(`HTML 预览已拦截页面跳转（可点击刷新重试）`, { variant: "warning" });
+        return;
+      }
+      if (event.type === "load") {
         toast.show(`HTML 预览提示：${event.message}`, { variant: "warning" });
       }
     },
@@ -631,6 +648,76 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
             {rawHtml}
           </Text>
         </ScrollView>
+      ) : frameStoppedMsg ? (
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 12,
+            padding: 24,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          <Icon name="AlertTriangle" size={24} color={theme.colors.statusWarning} />
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: theme.fontSize?.base ?? 14,
+              textAlign: "center",
+            }}
+          >
+            页面加载被 Paseo 沙箱中断（{frameStoppedMsg}）
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="重新加载预览"
+              onPress={handleRefresh}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderRadius: 8,
+                backgroundColor: theme.colors.accent,
+                opacity: pressed ? 0.72 : 1,
+              })}
+            >
+              <Icon name="RefreshCw" size={14} color={theme.colors.accentForeground} />
+              <Text
+                style={{
+                  color: theme.colors.accentForeground,
+                  fontSize: fontSm,
+                  fontWeight: "600",
+                }}
+              >
+                重新加载预览
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="在系统浏览器中打开"
+              onPress={() => void handleOpenInBrowser()}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                opacity: pressed ? 0.72 : 1,
+              })}
+            >
+              <Icon name="ExternalLink" size={14} color={theme.colors.foreground} />
+              <Text style={{ color: theme.colors.foreground, fontSize: fontSm }}>浏览器打开</Text>
+            </Pressable>
+          </View>
+        </View>
       ) : (
         <View style={{ flex: 1, minHeight: 0 }}>
           <HtmlFrame
