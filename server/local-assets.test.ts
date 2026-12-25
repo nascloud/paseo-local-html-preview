@@ -3,8 +3,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { findSvgIconProblem } from "@getpaseo/plugin";
 import { CHUNK_RAW_BYTES, openHtmlInBrowser, readAssetChunk, resolveSafeLocalAssetPath } from "./local-assets.ts";
 import { buildLocalAssetBridgeScript, injectLocalAssetBridge } from "../shared/html-bridge.ts";
+import { LOCAL_HTML_PANEL_ICON } from "../shared/panel-icon.ts";
 
 test("resolveSafeLocalAssetPath resolves relative Chinese/query/percent-encoded paths", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-html-preview-"));
@@ -142,4 +144,8 @@ test("openHtmlInBrowser rejects non-HTML and missing paths cleanly", async () =>
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("LOCAL_HTML_PANEL_ICON passes Paseo SVG validation", () => {
+  assert.equal(findSvgIconProblem(LOCAL_HTML_PANEL_ICON.svg), null);
 });
