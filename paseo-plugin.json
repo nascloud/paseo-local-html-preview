@@ -1,15 +1,16 @@
 {
   "id": "paseo-local-html-preview",
   "name": "Local HTML Preview",
-  "description": "Preview local HTML files with relative images, stylesheets, clipboard support, and one-click open in browser.",
+  "description": "Preview local HTML files with relative images, stylesheets, media, clipboard bridge, and one-click open in browser.",
+  "icon": "assets/icon.png",
   "media": [],
   "requirements": {
     "paseo": ">=0.22.1"
   },
   "translations": {
     "zh-CN": {
-      "name": "本地 HTML 预览（支持本地图片）",
-      "description": "预览本地 HTML 网页并自动加载相对路径图片与样式表，支持一键在系统浏览器中打开。"
+      "name": "本地 HTML 预览",
+      "description": "在 Paseo 中直接预览本地 HTML 网页并加载相对路径图片、样式表与音视频，支持剪贴板复制与一键浏览器打开。"
     }
   }
 }

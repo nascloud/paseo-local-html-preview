@@ -1,8 +1,8 @@
 {
   "name": "paseo-local-html-preview",
   "private": true,
-  "version": "0.1.0",
-  "description": "Preview local HTML files in Paseo with relative images, stylesheets, clipboard support, and one-click open in browser.",
+  "version": "0.2.0",
+  "description": "Preview local HTML files in Paseo with relative images, stylesheets, media, clipboard support, and one-click open in browser.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/nascloud/paseo-local-html-preview.git"
@@ -15,6 +15,7 @@
     "index.client.tsx",
     "index.server.ts",
     "index.server.tsx",
+    "assets/",
     "client/",
     "server/",
     "shared/"

@@ -19,6 +19,7 @@ import { injectLocalAssetBridge } from "../shared/html-bridge";
 import { openInBrowserRpc, readAssetChunkRpc } from "../shared/local-html";
 
 const MAX_CONCURRENT_ASSET_LOADS = 4;
+const MAX_DISPLAYED_ERRORS = 12;
 
 interface CachedAsset {
   ok: true;
@@ -32,6 +33,11 @@ interface FailedAsset {
 }
 
 type AssetResult = CachedAsset | FailedAsset;
+
+interface FailedAssetDetail {
+  ref: string;
+  error: string;
+}
 
 interface BridgeLoadAssetMessage {
   __paseoLocalHtml: string;
@@ -70,6 +76,13 @@ function isBridgeMessage(value: unknown, token: string): value is BridgeMessage 
   return false;
 }
 
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function createConcurrencyRunner(limit: number) {
   let active = 0;
   const queue: Array<() => void> = [];
@@ -104,6 +117,8 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [reloadTick, setReloadTick] = useState(0);
   const [stats, setStats] = useState({ requested: 0, loaded: 0, failed: 0 });
+  const [failedDetails, setFailedDetails] = useState<FailedAssetDetail[]>([]);
+  const [showErrors, setShowErrors] = useState(false);
   const [openingBrowser, setOpeningBrowser] = useState(false);
 
   const frameRef = useRef<HtmlFrameHandle>(null);
@@ -131,12 +146,24 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
   useEffect(() => {
     assetCacheRef.current.clear();
     setStats({ requested: 0, loaded: 0, failed: 0 });
+    setFailedDetails([]);
+    setShowErrors(false);
   }, [file.path, rawHtml, reloadTick]);
 
   const bridgedHtml = useMemo(() => {
     if (!rawHtml) return "";
     return injectLocalAssetBridge(rawHtml, bridgeToken);
   }, [rawHtml, bridgeToken]);
+
+  const recordFailure = useCallback((ref: string, error: string) => {
+    setStats((prev) => ({ ...prev, failed: prev.failed + 1 }));
+    setFailedDetails((prev) => {
+      if (prev.length >= MAX_DISPLAYED_ERRORS || prev.some((item) => item.ref === ref)) {
+        return prev;
+      }
+      return [...prev, { ref, error }];
+    });
+  }, []);
 
   const fetchFullAsset = useCallback(
     (assetRef: string): Promise<AssetResult> => {
@@ -219,7 +246,7 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
           const result = await fetchFullAsset(assetRef);
           if (!mountedRef.current || activeTokenRef.current !== token) return;
           if (!result.ok) {
-            setStats((prev) => ({ ...prev, failed: prev.failed + 1 }));
+            recordFailure(assetRef, result.error);
             frameRef.current?.postMessage({
               __paseoLocalHtml: token,
               type: "asset-error",
@@ -243,24 +270,28 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
           setStats((prev) => ({ ...prev, loaded: prev.loaded + 1 }));
         } catch (err) {
           if (!mountedRef.current || activeTokenRef.current !== token) return;
-          setStats((prev) => ({ ...prev, failed: prev.failed + 1 }));
+          const messageText = err instanceof Error ? err.message : String(err);
+          recordFailure(assetRef, messageText);
           frameRef.current?.postMessage({
             __paseoLocalHtml: token,
             type: "asset-error",
             reqId,
-            error: err instanceof Error ? err.message : String(err),
+            error: messageText,
           });
         }
       })();
     },
-    [fetchFullAsset],
+    [fetchFullAsset, recordFailure],
   );
 
-  const handleFrameError = useCallback((event: HtmlFrameErrorEvent) => {
-    if (event.type === "navigation" || event.type === "load") {
-      toast.show(`HTML 预览提示：${event.message}`, { variant: "warning" });
-    }
-  }, [toast]);
+  const handleFrameError = useCallback(
+    (event: HtmlFrameErrorEvent) => {
+      if (event.type === "navigation" || event.type === "load") {
+        toast.show(`HTML 预览提示：${event.message}`, { variant: "warning" });
+      }
+    },
+    [toast],
+  );
 
   const handleOpenInBrowser = useCallback(async () => {
     if (openingBrowser) return;
@@ -285,18 +316,23 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
 
   const fontSm = theme.fontSize?.sm ?? 12;
   const fontCode = theme.fontSize?.code ?? 13;
+  const sizeLabel = formatFileSize(file.size);
 
   const statusText = useMemo(() => {
-    if (stats.requested === 0) return "本地 HTML 预览";
+    if (stats.requested === 0) {
+      return sizeLabel && !layout.compact ? `本地 HTML 预览 · ${sizeLabel}` : "本地 HTML 预览";
+    }
     const done = stats.loaded + stats.failed;
     if (done < stats.requested) {
       return `加载本地资源 ${done}/${stats.requested}...`;
     }
     if (stats.failed > 0) {
-      return `已加载 ${stats.loaded} 项 · ${stats.failed} 项失败`;
+      return `已加载 ${stats.loaded} 项 · ${stats.failed} 项失败（点击查看）`;
     }
-    return `已加载 ${stats.loaded} 项本地资源`;
-  }, [stats]);
+    return sizeLabel && !layout.compact
+      ? `已加载 ${stats.loaded} 项本地资源 · ${sizeLabel}`
+      : `已加载 ${stats.loaded} 项本地资源`;
+  }, [stats, sizeLabel, layout.compact]);
 
   if (fileState.status === "loading") {
     return <Loading />;
@@ -338,6 +374,8 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
     );
   }
 
+  const isLoadingAssets = stats.requested > 0 && stats.loaded + stats.failed < stats.requested;
+
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
       <View
@@ -353,14 +391,36 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
           borderBottomColor: theme.colors.border,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+        <Pressable
+          accessibilityRole={stats.failed > 0 ? "button" : "text"}
+          accessibilityLabel={statusText}
+          disabled={stats.failed === 0}
+          onPress={() => {
+            if (stats.failed > 0) setShowErrors((prev) => !prev);
+          }}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            flexShrink: 1,
+            opacity: stats.failed > 0 && pressed ? 0.72 : 1,
+          })}
+        >
           <Icon
-            name={stats.failed > 0 ? "AlertTriangle" : "Image"}
+            name={
+              stats.failed > 0
+                ? "AlertTriangle"
+                : isLoadingAssets
+                  ? "Loader"
+                  : stats.loaded > 0
+                    ? "CheckCircle2"
+                    : "Globe"
+            }
             size={14}
             color={
               stats.failed > 0
                 ? theme.colors.statusWarning
-                : stats.loaded > 0
+                : stats.loaded > 0 && !isLoadingAssets
                   ? theme.colors.statusSuccess
                   : theme.colors.foregroundMuted
             }
@@ -374,14 +434,14 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
           >
             {statusText}
           </Text>
-        </View>
+        </Pressable>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={viewMode === "preview" ? "查看源码" : "返回预览"}
             onPress={() => setViewMode((m) => (m === "preview" ? "source" : "preview"))}
-            style={{
+            style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",
               gap: 4,
@@ -391,7 +451,8 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
               borderWidth: 1,
               borderColor: theme.colors.border,
               backgroundColor: theme.colors.surface0,
-            }}
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Icon
               name={viewMode === "preview" ? "Code" : "Eye"}
@@ -409,7 +470,7 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
             accessibilityRole="button"
             accessibilityLabel="刷新预览与图片缓存"
             onPress={handleRefresh}
-            style={{
+            style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",
               gap: 4,
@@ -419,7 +480,8 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
               borderWidth: 1,
               borderColor: theme.colors.border,
               backgroundColor: theme.colors.surface0,
-            }}
+              opacity: pressed ? 0.72 : 1,
+            })}
           >
             <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
             {!layout.compact ? (
@@ -432,7 +494,7 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
             accessibilityLabel="在系统浏览器中打开"
             disabled={openingBrowser}
             onPress={() => void handleOpenInBrowser()}
-            style={{
+            style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",
               gap: 4,
@@ -440,8 +502,8 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
               paddingVertical: 4,
               borderRadius: 6,
               backgroundColor: theme.colors.accent,
-              opacity: openingBrowser ? 0.6 : 1,
-            }}
+              opacity: openingBrowser || pressed ? 0.72 : 1,
+            })}
           >
             <Icon name="ExternalLink" size={13} color={theme.colors.accentForeground} />
             <Text
@@ -456,6 +518,58 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
           </Pressable>
         </View>
       </View>
+
+      {showErrors && failedDetails.length > 0 ? (
+        <View
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            gap: 4,
+            backgroundColor: theme.colors.surface2,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <Text
+              style={{
+                color: theme.colors.statusWarning,
+                fontSize: fontSm,
+                fontWeight: "600",
+              }}
+            >
+              未加载的本地资源（{stats.failed}）
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="收起错误列表"
+              onPress={() => setShowErrors(false)}
+              style={({ pressed }) => ({ padding: 2, opacity: pressed ? 0.65 : 1 })}
+            >
+              <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+          {failedDetails.map((item) => (
+            <Text
+              key={item.ref}
+              numberOfLines={2}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fontSm,
+                fontFamily: "monospace",
+              }}
+            >
+              • {item.ref} — {item.error}
+            </Text>
+          ))}
+        </View>
+      ) : null}
 
       {viewMode === "source" ? (
         <ScrollView

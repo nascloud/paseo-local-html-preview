@@ -4,7 +4,7 @@
  * Why runtime interception (not only static HTML regex):
  * Many local HTML reports/reviewers build <img> tags dynamically in JavaScript (e.g. from JSON data
  * or lightbox handlers). Hooking HTMLImageElement.prototype.src + Element.prototype.setAttribute +
- * MutationObserver handles both static markup and JS-rendered images uniformly.
+ * MutationObserver handles both static markup and JS-rendered assets uniformly.
  */
 export function buildLocalAssetBridgeScript(bridgeToken: string): string {
   const tokenJson = JSON.stringify(bridgeToken);
@@ -16,6 +16,7 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
   var reqIdToKey = new Map();
   var inflightChunks = new Map();
   var clipboardWaiters = new Map();
+  var createdBlobUrls = [];
   var nextReqId = 1;
 
   function isLocalRelativeRef(raw) {
@@ -34,6 +35,30 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
     var qIdx = s.indexOf("?");
     if (qIdx >= 0) s = s.slice(0, qIdx);
     return s;
+  }
+
+  function resolveRelativePath(baseFile, relRef) {
+    var cleanRel = normalizeKey(relRef).replace(/\\\\/g, "/");
+    if (!baseFile || !cleanRel) return cleanRel;
+    var cleanBase = normalizeKey(baseFile).replace(/\\\\/g, "/");
+    var slashIdx = cleanBase.lastIndexOf("/");
+    if (slashIdx < 0) return cleanRel;
+    var baseParts = cleanBase.slice(0, slashIdx).split("/").filter(Boolean);
+    var relParts = cleanRel.split("/");
+    for (var i = 0; i < relParts.length; i++) {
+      var seg = relParts[i];
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (baseParts.length > 0 && baseParts[baseParts.length - 1] !== "..") {
+          baseParts.pop();
+        } else {
+          baseParts.push("..");
+        }
+      } else {
+        baseParts.push(seg);
+      }
+    }
+    return baseParts.join("/");
   }
 
   function base64ToUint8Array(b64) {
@@ -88,6 +113,13 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
     }
   }
 
+  window.addEventListener("beforeunload", function () {
+    for (var i = 0; i < createdBlobUrls.length; i++) {
+      try { URL.revokeObjectURL(createdBlobUrls[i]); } catch (_) {}
+    }
+    createdBlobUrls.length = 0;
+  });
+
   window.addEventListener("message", function (event) {
     var data = event && event.data;
     if (!data || typeof data !== "object" || data.__paseoLocalHtml !== TOKEN) return;
@@ -134,6 +166,7 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
         try {
           var blob = new Blob(rec.parts, { type: rec.mimeType });
           var url = URL.createObjectURL(blob);
+          createdBlobUrls.push(url);
           finishKey(key, { ok: true, url: url, blob: blob, mimeType: rec.mimeType });
         } catch (err) {
           finishKey(key, { ok: false, error: String(err) });
@@ -168,6 +201,81 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
       else nativeSetAttribute.call(img, "src", res.url);
     });
     return true;
+  }
+
+  function applySrcset(el, rawSrcset) {
+    if (!rawSrcset || el.dataset.paseoLocalSrcset === rawSrcset) return;
+    var entries = rawSrcset.split(",").map(function (part) {
+      var trimmed = part.trim();
+      var spaceIdx = trimmed.search(/\\s/);
+      if (spaceIdx < 0) return { raw: trimmed, url: trimmed, desc: "" };
+      return {
+        raw: trimmed,
+        url: trimmed.slice(0, spaceIdx),
+        desc: trimmed.slice(spaceIdx)
+      };
+    });
+    var targets = entries.filter(function (item) { return isLocalRelativeRef(item.url); });
+    if (!targets.length) return;
+    el.dataset.paseoLocalSrcset = rawSrcset;
+    var remaining = targets.length;
+    var mapped = new Map();
+    targets.forEach(function (item) {
+      requestAsset(item.url, function (res) {
+        if (res && res.ok) mapped.set(item.url, res.url);
+        remaining--;
+        if (remaining === 0 && el.dataset.paseoLocalSrcset === rawSrcset) {
+          var rebuilt = entries.map(function (entry) {
+            var nextUrl = mapped.get(entry.url) || entry.url;
+            return nextUrl + entry.desc;
+          }).join(", ");
+          nativeSetAttribute.call(el, "srcset", rebuilt);
+        }
+      });
+    });
+  }
+
+  function rewriteCssTextUrls(cssText, baseFile, onDone) {
+    var re = /url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi;
+    var matches = [];
+    var m;
+    while ((m = re.exec(cssText)) !== null) {
+      var rawUrl = (m[2] || "").trim();
+      if (isLocalRelativeRef(rawUrl)) {
+        matches.push({ full: m[0], raw: rawUrl, resolved: resolveRelativePath(baseFile, rawUrl) });
+      }
+    }
+    if (!matches.length) {
+      onDone(cssText);
+      return;
+    }
+    var remaining = matches.length;
+    var replacements = new Map();
+    matches.forEach(function (item) {
+      requestAsset(item.resolved, function (res) {
+        if (res && res.ok) replacements.set(item.full, 'url("' + res.url + '")');
+        remaining--;
+        if (remaining === 0) {
+          var nextCss = cssText.replace(re, function (full) {
+            return replacements.get(full) || full;
+          });
+          onDone(nextCss);
+        }
+      });
+    });
+  }
+
+  function processInlineStyle(el) {
+    var styleAttr = el.getAttribute("style");
+    if (!styleAttr || styleAttr.indexOf("url(") < 0) return;
+    if (el.dataset.paseoLocalStyle === styleAttr) return;
+    el.dataset.paseoLocalStyle = styleAttr;
+    rewriteCssTextUrls(styleAttr, "", function (rewritten) {
+      if (rewritten !== styleAttr && el.dataset.paseoLocalStyle === styleAttr) {
+        el.dataset.paseoLocalStyle = rewritten;
+        nativeSetAttribute.call(el, "style", rewritten);
+      }
+    });
   }
 
   if (nativeImgSrcSetter && nativeImgSrcGetter) {
@@ -209,11 +317,16 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
   function processElement(el) {
     if (!el || el.nodeType !== 1) return;
     var tag = el.tagName;
+    if (el.hasAttribute("style")) {
+      processInlineStyle(el);
+    }
     if (tag === "IMG") {
       var raw = el.getAttribute("src");
       if (raw && isLocalRelativeRef(raw)) {
         applyImageSrc(el, raw);
       }
+      var srcset = el.getAttribute("srcset");
+      if (srcset) applySrcset(el, srcset);
       return;
     }
     if (tag === "SOURCE" || tag === "VIDEO" || tag === "AUDIO") {
@@ -229,6 +342,10 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
           }
         });
       }
+      if (tag === "SOURCE") {
+        var sourceSrcset = el.getAttribute("srcset");
+        if (sourceSrcset) applySrcset(el, sourceSrcset);
+      }
       if (tag === "VIDEO") {
         var poster = el.getAttribute("poster");
         if (poster && isLocalRelativeRef(poster)) {
@@ -242,6 +359,17 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
       }
       return;
     }
+    if (tag === "STYLE") {
+      if (el.dataset.paseoStyleRewritten) return;
+      var inlineCss = el.textContent || "";
+      if (inlineCss.indexOf("url(") >= 0) {
+        el.dataset.paseoStyleRewritten = "1";
+        rewriteCssTextUrls(inlineCss, "", function (rewritten) {
+          if (rewritten !== inlineCss) el.textContent = rewritten;
+        });
+      }
+      return;
+    }
     if (tag === "LINK") {
       var rel = (el.getAttribute("rel") || "").toLowerCase();
       var href = el.getAttribute("href");
@@ -250,10 +378,13 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
         requestAsset(href, function (res) {
           if (!res || !res.ok || !res.blob) return;
           res.blob.text().then(function (cssText) {
-            var style = document.createElement("style");
-            style.setAttribute("data-paseo-local-css", href);
-            style.textContent = cssText;
-            if (el.parentNode) el.parentNode.insertBefore(style, el.nextSibling);
+            rewriteCssTextUrls(cssText, href, function (rewritten) {
+              var style = document.createElement("style");
+              style.setAttribute("data-paseo-local-css", href);
+              style.dataset.paseoStyleRewritten = "1";
+              style.textContent = rewritten;
+              if (el.parentNode) el.parentNode.insertBefore(style, el.nextSibling);
+            });
           }).catch(function () {});
         });
       }
@@ -264,7 +395,7 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
     if (!root) return;
     if (root.nodeType === 1) processElement(root);
     if (typeof root.querySelectorAll === "function") {
-      var nodes = root.querySelectorAll("img[src], source[src], video[src], video[poster], audio[src], link[rel='stylesheet'][href]");
+      var nodes = root.querySelectorAll("img[src], img[srcset], source[src], source[srcset], video[src], video[poster], audio[src], link[rel='stylesheet'][href], style, [style*='url(']");
       for (var i = 0; i < nodes.length; i++) {
         processElement(nodes[i]);
       }
@@ -289,7 +420,7 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["src", "href", "poster"]
+      attributeFilter: ["src", "srcset", "href", "poster", "style"]
     });
   }
 

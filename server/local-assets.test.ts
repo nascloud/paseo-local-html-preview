@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { CHUNK_RAW_BYTES, openHtmlInBrowser, readAssetChunk, resolveSafeLocalAssetPath } from "./local-assets.ts";
-import { injectLocalAssetBridge } from "../shared/html-bridge.ts";
+import { buildLocalAssetBridgeScript, injectLocalAssetBridge } from "../shared/html-bridge.ts";
 
 test("resolveSafeLocalAssetPath resolves relative Chinese/query/percent-encoded paths", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-html-preview-"));
@@ -81,7 +81,7 @@ test("readAssetChunk splits files larger than CHUNK_RAW_BYTES and reassembles id
   }
 });
 
-test("injectLocalAssetBridge inserts bridge right after <head> without raw closing script tags", () => {
+test("injectLocalAssetBridge inserts bridge right after <head> with valid JS syntax", () => {
   const html = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><img src="a.png"></body></html>';
   const out = injectLocalAssetBridge(html, "tok-123");
   const headEnd = out.indexOf("<head>") + "<head>".length;
@@ -89,6 +89,42 @@ test("injectLocalAssetBridge inserts bridge right after <head> without raw closi
   const metaPos = out.indexOf('<meta charset="utf-8">');
   assert.ok(scriptPos > headEnd && scriptPos < metaPos);
   assert.ok(out.includes('"tok-123"'));
+  assert.ok(out.includes("beforeunload"));
+  assert.ok(out.includes("rewriteCssTextUrls"));
+
+  // Parse the emitted inline script body as real JavaScript to catch template-literal escaping bugs.
+  const rawScript = buildLocalAssetBridgeScript("tok-syntax");
+  const match = /^<script[^>]*>([\s\S]*)<\/script>$/.exec(rawScript);
+  assert.ok(match);
+  assert.doesNotThrow(() => new Function(match[1]));
+});
+
+test("injectLocalAssetBridge handles fragment HTML without <head> tag", () => {
+  const fragment = '<div><img src="banner.jpg" srcset="banner.jpg 1x, banner@2x.jpg 2x"></div>';
+  const out = injectLocalAssetBridge(fragment, "tok-frag");
+  assert.ok(out.startsWith('<script data-paseo-local-html-bridge="1">'));
+  assert.ok(out.includes(fragment));
+});
+
+test("readAssetChunk reads CSS assets and rejects out-of-range chunk indices", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-html-css-"));
+  try {
+    const htmlPath = path.join(tmpDir, "index.html");
+    const cssPath = path.join(tmpDir, "theme.css");
+    await fs.writeFile(htmlPath, "<html></html>", "utf8");
+    await fs.writeFile(cssPath, "body { color: #111; }", "utf8");
+
+    const okChunk = await readAssetChunk({ htmlPath, assetRef: "theme.css", chunkIndex: 0 });
+    assert.equal(okChunk.ok, true);
+    assert.equal(okChunk.mimeType, "text/css; charset=utf-8");
+    assert.equal(Buffer.from(okChunk.chunkBase64 ?? "", "base64").toString("utf8"), "body { color: #111; }");
+
+    const badChunk = await readAssetChunk({ htmlPath, assetRef: "theme.css", chunkIndex: 2 });
+    assert.equal(badChunk.ok, false);
+    assert.ok(badChunk.error?.includes("out of range"));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("openHtmlInBrowser rejects non-HTML and missing paths cleanly", async () => {
