@@ -123,6 +123,10 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
 
   const frameRef = useRef<HtmlFrameHandle>(null);
   const mountedRef = useRef(true);
+  const frameLoadedRef = useRef(false);
+  const autoRetryCountRef = useRef(0);
+  const statsRef = useRef({ requested: 0, loaded: 0, failed: 0 });
+  const statsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const assetCacheRef = useRef<Map<string, Promise<AssetResult>>>(new Map());
   const runnerRef = useRef(createConcurrencyRunner(MAX_CONCURRENT_ASSET_LOADS));
 
@@ -130,7 +134,20 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (statsTimerRef.current !== null) {
+        clearTimeout(statsTimerRef.current);
+        statsTimerRef.current = null;
+      }
     };
+  }, []);
+
+  const scheduleStatsSync = useCallback(() => {
+    if (statsTimerRef.current !== null) return;
+    statsTimerRef.current = setTimeout(() => {
+      statsTimerRef.current = null;
+      if (!mountedRef.current) return;
+      setStats({ ...statsRef.current });
+    }, 60);
   }, []);
 
   const rawHtml = fileState.status === "ready" ? fileState.text : "";
@@ -145,25 +162,39 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
 
   useEffect(() => {
     assetCacheRef.current.clear();
+    frameLoadedRef.current = false;
+    statsRef.current = { requested: 0, loaded: 0, failed: 0 };
+    if (statsTimerRef.current !== null) {
+      clearTimeout(statsTimerRef.current);
+      statsTimerRef.current = null;
+    }
     setStats({ requested: 0, loaded: 0, failed: 0 });
     setFailedDetails([]);
     setShowErrors(false);
   }, [file.path, rawHtml, reloadTick]);
+
+  useEffect(() => {
+    autoRetryCountRef.current = 0;
+  }, [file.path, rawHtml]);
 
   const bridgedHtml = useMemo(() => {
     if (!rawHtml) return "";
     return injectLocalAssetBridge(rawHtml, bridgeToken);
   }, [rawHtml, bridgeToken]);
 
-  const recordFailure = useCallback((ref: string, error: string) => {
-    setStats((prev) => ({ ...prev, failed: prev.failed + 1 }));
-    setFailedDetails((prev) => {
-      if (prev.length >= MAX_DISPLAYED_ERRORS || prev.some((item) => item.ref === ref)) {
-        return prev;
-      }
-      return [...prev, { ref, error }];
-    });
-  }, []);
+  const recordFailure = useCallback(
+    (ref: string, error: string) => {
+      statsRef.current.failed += 1;
+      scheduleStatsSync();
+      setFailedDetails((prev) => {
+        if (prev.length >= MAX_DISPLAYED_ERRORS || prev.some((item) => item.ref === ref)) {
+          return prev;
+        }
+        return [...prev, { ref, error }];
+      });
+    },
+    [scheduleStatsSync],
+  );
 
   const fetchFullAsset = useCallback(
     (assetRef: string): Promise<AssetResult> => {
@@ -239,7 +270,8 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
       }
 
       const { reqId, assetRef } = message;
-      setStats((prev) => ({ ...prev, requested: prev.requested + 1 }));
+      statsRef.current.requested += 1;
+      scheduleStatsSync();
 
       void (async () => {
         try {
@@ -267,7 +299,8 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
               chunkBase64: result.chunks[chunkIndex],
             });
           }
-          setStats((prev) => ({ ...prev, loaded: prev.loaded + 1 }));
+          statsRef.current.loaded += 1;
+          scheduleStatsSync();
         } catch (err) {
           if (!mountedRef.current || activeTokenRef.current !== token) return;
           const messageText = err instanceof Error ? err.message : String(err);
@@ -281,11 +314,21 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
         }
       })();
     },
-    [fetchFullAsset, recordFailure],
+    [fetchFullAsset, recordFailure, scheduleStatsSync],
   );
+
+  const handleFrameLoad = useCallback(() => {
+    frameLoadedRef.current = true;
+  }, []);
 
   const handleFrameError = useCallback(
     (event: HtmlFrameErrorEvent) => {
+      if (event.type === "navigation" && !frameLoadedRef.current && autoRetryCountRef.current < 1) {
+        // Recover once automatically if HtmlFrame's 50ms initial ready-handshake timer tripped under heavy load.
+        autoRetryCountRef.current += 1;
+        setReloadTick((v) => v + 1);
+        return;
+      }
       if (event.type === "navigation" || event.type === "load") {
         toast.show(`HTML 预览提示：${event.message}`, { variant: "warning" });
       }
@@ -596,6 +639,7 @@ export function LocalHtmlPreviewPanel({ file, theme, layout }: PluginFilePanelPr
             html={bridgedHtml}
             fill
             scrollEnabled
+            onLoad={handleFrameLoad}
             onMessage={handleFrameMessage}
             onError={handleFrameError}
             testID="local-html-preview-frame"

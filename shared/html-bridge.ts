@@ -17,6 +17,8 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
   var inflightChunks = new Map();
   var clipboardWaiters = new Map();
   var createdBlobUrls = [];
+  var outboundAssetQueue = [];
+  var bridgeReady = false;
   var nextReqId = 1;
 
   function isLocalRelativeRef(raw) {
@@ -81,6 +83,41 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
     }
   }
 
+  function postAssetRequest(reqId, key) {
+    try {
+      window.parent.postMessage({
+        __paseoLocalHtml: TOKEN,
+        type: "load-asset",
+        reqId: reqId,
+        assetRef: key
+      }, "*");
+    } catch (err) {
+      reqIdToKey.delete(reqId);
+      finishKey(key, { ok: false, error: String(err) });
+    }
+  }
+
+  function flushAssetQueue() {
+    if (bridgeReady) return;
+    bridgeReady = true;
+    var queued = outboundAssetQueue.splice(0, outboundAssetQueue.length);
+    for (var i = 0; i < queued.length; i++) {
+      postAssetRequest(queued[i].reqId, queued[i].key);
+    }
+  }
+
+  function scheduleFlushAfterLoad() {
+    // Wait a brief tick after window load so Paseo HtmlFrame bootstrap ready handshake
+    // always reaches the host first (avoiding HtmlFrame 50ms navigation-guard timeout).
+    setTimeout(flushAssetQueue, 25);
+  }
+
+  if (document.readyState === "complete") {
+    scheduleFlushAfterLoad();
+  } else {
+    window.addEventListener("load", scheduleFlushAfterLoad, { once: true });
+  }
+
   function requestAsset(rawRef, cb) {
     var key = normalizeKey(rawRef);
     if (!key) {
@@ -100,16 +137,10 @@ export function buildLocalAssetBridgeScript(bridgeToken: string): string {
     pendingCallbacks.set(key, [cb]);
     var reqId = "a" + (nextReqId++);
     reqIdToKey.set(reqId, key);
-    try {
-      window.parent.postMessage({
-        __paseoLocalHtml: TOKEN,
-        type: "load-asset",
-        reqId: reqId,
-        assetRef: key
-      }, "*");
-    } catch (err) {
-      reqIdToKey.delete(reqId);
-      finishKey(key, { ok: false, error: String(err) });
+    if (bridgeReady) {
+      postAssetRequest(reqId, key);
+    } else {
+      outboundAssetQueue.push({ reqId: reqId, key: key });
     }
   }
 
